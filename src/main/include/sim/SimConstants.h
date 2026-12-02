@@ -185,15 +185,7 @@ inline constexpr double kFeederInertia = 0.0015;
 inline constexpr double kIndexerInertia = 0.0015;
 }  // namespace hopper
 
-namespace fuel {
-/** FUEL: 5.91 in high-density foam ball, ~0.5 lb (game manual). */
-inline constexpr double kRadiusM = 5.91 / 2 * kInToM;
-inline constexpr double kMassKg = 0.215;
-inline constexpr double kRestitution = 0.55;
-inline constexpr double kRollingFriction = 0.06;
-inline constexpr double kDragCoefficient = 0.50;
-inline constexpr double kMagnusCoefficient = 0.25;
-}  // namespace fuel
+// FUEL (size, mass, bounce, drag, spin) is the game's: mayhem::games::rebuilt2026::fuel.
 
 namespace battery {
 inline constexpr double kOpenCircuitVolts = 12.6;

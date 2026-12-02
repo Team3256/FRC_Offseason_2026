@@ -22,7 +22,6 @@
 #include "mayhem/sim/phoenix6.hpp"
 #include "mayhem/sim/swerve_requests.hpp"
 #include "mayhem/sim/wpilib_sim.hpp"
-#include "sim/Rebuilt2026.h"
 #include "sim/SimConstants.h"
 #include "subsystems/linearslide/LinearSlideConstants.h"
 #include "subsystems/shooter/ShooterConstants.h"
@@ -33,14 +32,13 @@
 namespace sim {
 namespace {
 namespace sc = sim_constants;
+namespace rb = mayhem::games::rebuilt2026;
 using mayhem::sim::DcMotor;
 using mayhem::sim::TalonFx;
 using mayhem::sim::Vec3;
 constexpr double kPi = std::numbers::pi;
 constexpr double kDt = sc::kPhysicsDt;
 constexpr int kTicksPerControl = 4;  // Phoenix's odometry/control thread: 250 Hz
-/** Robot::Robot sets the roboRIO brownout threshold to 4.75 V. */
-constexpr double kBrownoutVolts = 4.75;
 /** A contact step with more impulse than this (N s per 1 ms, i.e. 300 N) counts as a hit. */
 constexpr double kHitImpulse = 0.3;
 
@@ -89,24 +87,13 @@ mayhem::sim::SwerveParams MakeSwerveParams(const Perturbation& p) {
   return s;
 }
 
-mayhem::sim::BallParams MakeBallParams() {
-  mayhem::sim::BallParams b;
-  b.radius = sc::fuel::kRadiusM;
-  b.mass = sc::fuel::kMassKg;
-  b.restitution = sc::fuel::kRestitution;
-  b.rollingFriction = sc::fuel::kRollingFriction;
-  b.dragCd = sc::fuel::kDragCoefficient;
-  b.magnus = sc::fuel::kMagnusCoefficient;
-  return b;
-}
-
 /**
  * Height where a ball launched from z0 at speed v and elevation theta (backspin per the shooter
  * constants) crosses targetZ on the way down, as horizontal distance; NaN if it never gets there.
  * Same flight model as mayhem::sim::GamePieces (gravity, quadratic drag, Magnus, spin decay).
  */
 double RangeAtHeight(double v, double theta, double z0, double targetZ, double* time = nullptr) {
-  const auto b = MakeBallParams();
+  const auto b = rb::fuel::Params();
   const double area = kPi * b.radius * b.radius;
   const double kDrag = 0.5 * b.airDensity * b.dragCd * area / b.mass;
   const double kMagnus = 0.5 * b.airDensity * area * b.radius * b.magnus / b.mass;
@@ -188,14 +175,6 @@ double SolveAngle(double v, double range, double z0, double targetZ, bool highAr
 
 // ------------------------------------------------------------------------------------------------
 
-struct PhysicsWorld::MotorEntry {
-  ctre::phoenix6::hardware::TalonFX* device;
-  int id;
-  Mechanism mechanism;
-  TalonFx emulator;
-  bool follower = false;
-};
-
 PhysicsWorld& PhysicsWorld::Get() {
   if (!g_world) {
     g_world.reset(new PhysicsWorld());
@@ -255,16 +234,16 @@ PhysicsWorld::PhysicsWorld()
       mayhem::sim::FromPhoenix(m.DriveMotorInitialConfigs),
       mayhem::sim::FromPhoenix(m.SteerMotorInitialConfigs));
 
-  // Field and FUEL.
+  // The game: Mayhem's REBUILT field (or an empty carpet), its FUEL, HUBs, timeline and scoring.
   m_fieldEnabled = g_nextField;
-  m_fuel = std::make_unique<mayhem::sim::GamePieces>(MakeBallParams());
+  rb::Game::Options options;
+  options.field = m_fieldEnabled;
+  m_game = std::make_unique<rb::Game>(options, m_score);
   if (m_fieldEnabled) {
-    rebuilt::BuildField(m_terrain, m_obstacles);
-    for (const auto& p : rebuilt::StagedFuel()) {
-      m_fuel->Spawn(p[0], p[1]);
-    }
+    m_game->PlaceFieldFuel();
   }
-  m_robotIndex = m_fuel->AddRobot(m_swerve.get());
+  auto& fuel = m_game->Fuel();
+  m_robotIndex = fuel.AddRobot(m_swerve.get());
   mayhem::sim::IntakeZone intake;
   intake.name = "intake";
   intake.robot = m_robotIndex;
@@ -276,27 +255,8 @@ PhysicsWorld::PhysicsWorld()
   intake.zMax = 0.25;
   intake.canAccept = [this] { return HopperCount() < sc::hopper::kCapacity; };
   intake.onIntake = [this](int) { m_metrics.intaked++; };
-  m_intakeIndex = m_fuel->AddIntake(intake);
+  m_intakeIndex = fuel.AddIntake(intake);
   Preload(sc::hopper::kPreload);
-  for (bool red : {false, true}) {
-    const auto c = rebuilt::HubCenter(red);
-    mayhem::sim::GoalVolume hub;
-    hub.name = red ? "hub_red" : "hub_blue";
-    hub.cx = c[0];
-    hub.cy = c[1];
-    hub.radius = rebuilt::kHubOpeningRadiusM - sc::fuel::kRadiusM;
-    hub.zMin = rebuilt::kHubGoalBottomM;
-    hub.zMax = rebuilt::kHubTopM;
-    hub.onScore = [this, red](int ball, int) {
-      const bool weAreRed =
-          frc::DriverStation::GetAlliance().value_or(frc::DriverStation::Alliance::kBlue) ==
-          frc::DriverStation::Alliance::kRed;
-      (red == weAreRed ? m_metrics.scoredOwnHub : m_metrics.scoredOtherHub)++;
-      // Scored FUEL comes back out of the hub into the neutral zone.
-      m_respawns.push_back({ball, m_time + 1.0, red});
-    };
-    m_fuel->AddGoal(hub);
-  }
 
   // Starting pose: open carpet in the blue alliance zone, facing red.
   SetTruePose(frc::Pose2d{3_m, 2_m, frc::Rotation2d{}});
@@ -308,35 +268,16 @@ PhysicsWorld::PhysicsWorld()
 void PhysicsWorld::AttachMotor(Mechanism mechanism, ctre::phoenix6::hardware::TalonFX& device,
                                const ctre::phoenix6::configs::TalonFXConfiguration& config,
                                const DcMotor& trapezoidal, const DcMotor& foc) {
-  auto motor = std::make_unique<MotorEntry>(
-      MotorEntry{&device, device.GetDeviceID(), mechanism,
-                 TalonFx{trapezoidal, foc, mayhem::sim::FromPhoenix(config)}});
-  m_motors.push_back(std::move(motor));
-}
-
-PhysicsWorld::MotorEntry* PhysicsWorld::Find(
-    const ctre::phoenix6::hardware::TalonFX& device) const {
-  for (const auto& m : m_motors) {
-    if (m->device == &device) {
-      return m.get();
-    }
-  }
-  return nullptr;
+  m_motors.Attach(mechanism, device, config, trapezoidal, foc);
 }
 
 const TalonFx& PhysicsWorld::Motor(const ctre::phoenix6::hardware::TalonFX& device) const {
-  const auto* m = Find(device);
-  if (!m) {
-    throw std::logic_error("PhysicsWorld: motor was never attached");
-  }
-  return m->emulator;
+  return m_motors.Motor(device);
 }
 
 void PhysicsWorld::SetMechanismPosition(const ctre::phoenix6::hardware::TalonFX& device,
                                         double rotations) {
-  if (auto* m = Find(device)) {
-    m->emulator.SetMechanismPosition(rotations);
-  }
+  m_motors.SetMechanismPosition(device, rotations);
 }
 
 frc::Pose2d PhysicsWorld::TruePose() const { return mayhem::sim::ToPose2d(m_swerve->Pose()); }
@@ -345,7 +286,7 @@ frc::Pose3d PhysicsWorld::TruePose3d() const { return mayhem::sim::ToPose3d(m_sw
 
 void PhysicsWorld::SetTruePose(const frc::Pose2d& pose) {
   m_swerve->SetPose(pose.X().value(), pose.Y().value(), pose.Rotation().Radians().value(),
-                    &m_terrain);
+                    &m_game->FieldTerrain());
 }
 
 void PhysicsWorld::OnOdometryReset(const frc::Pose2d& pose) {
@@ -358,12 +299,13 @@ void PhysicsWorld::OnOdometryReset(const frc::Pose2d& pose) {
                   pose.Rotation() + frc::Rotation2d{units::radian_t{m_perturbation.startYaw}}});
 }
 
-int PhysicsWorld::HopperCount() const { return m_fuel->HeldCount(m_robotIndex); }
+int PhysicsWorld::HopperCount() const { return m_game->Fuel().HeldCount(m_robotIndex); }
 
 void PhysicsWorld::Preload(int n) {
+  auto& fuel = m_game->Fuel();
   for (int i = 0; i < n; i++) {
-    const int ball = m_fuel->Spawn(0, 0);
-    m_fuel->SetHeld(ball, m_robotIndex);
+    const int ball = fuel.Spawn(0, 0);
+    fuel.SetHeld(ball, m_robotIndex);
   }
 }
 
@@ -378,7 +320,8 @@ double PhysicsWorld::HoodAngle() const { return const_cast<mayhem::sim::Arm&>(m_
 void PhysicsWorld::Step(double loopSeconds) {
   const int steps = std::max(1, static_cast<int>(std::lround(loopSeconds / kDt)));
   const double start = frc::Timer::GetFPGATimestamp().value();
-  ReadControls();
+  FollowMatchMode();
+  m_motors.ReadControls();
   // A disabled robot's TalonFXs output neutral (brake or coast, as configured), whatever they were
   // last told; the swerve request is re-applied every tick, so it is overridden there too.
   const bool enabled = frc::DriverStation::IsEnabled();
@@ -389,36 +332,23 @@ void PhysicsWorld::Step(double loopSeconds) {
     const double bus = m_battery.BusVoltage();
     // roboRIO brownout (Robot sets the threshold to 4.75 V): motor outputs are disabled until the
     // battery recovers.
-    if (bus < kBrownoutVolts) {
-      m_brownedOut = true;
-      m_metrics.brownedOut = true;
-    } else if (bus > kBrownoutVolts + 0.5) {
-      m_brownedOut = false;
+    m_metrics.brownedOut |= m_brownout.Update(bus);
+    if (k % kTicksPerControl == 0 && m_controlTick) {
+      m_controlTick(start + k * kDt);
     }
-    if (k % kTicksPerControl == 0 && m_driveHooks) {
-      m_driveHooks->ControlTick(start + k * kDt);
-    }
-    if (m_brownedOut || !enabled) {
-      for (std::size_t i = 0; i < m_swerve->ModuleCount(); i++) {
-        m_swerve->DriveMotor(i).SetControl(mayhem::sim::NeutralOut{});
-        m_swerve->SteerMotor(i).SetControl(mayhem::sim::NeutralOut{});
-      }
-      for (auto& m : m_motors) {
-        m->emulator.SetControl(mayhem::sim::NeutralOut{});
-      }
+    if (m_brownout.Active() || !enabled) {
+      mayhem::sim::phoenix6::NeutralSwerve(*m_swerve);
+      m_motors.Neutral();
     }
     StepMechanisms(kDt, bus);
     const auto pose = m_swerve->Pose3();
     m_hood.SetPitchOffset(-pose.pitch);
     m_slide.SetPitchOffset(-pose.pitch);
     m_swerve->SetRobotHeight(m_robotHeight);
-    m_swerve->Step(kDt, bus, &m_terrain, &m_obstacles);
+    m_swerve->Step(kDt, bus, &m_game->FieldTerrain(), &m_game->RobotObstacles());
     StepGame(kDt);
     // Signed: regeneration (a flywheel slowing, a robot braking) charges the battery.
-    double current = m_swerve->TotalSupplyCurrent();
-    for (const auto& m : m_motors) {
-      current += m->emulator.SupplyCurrent();
-    }
+    const double current = m_motors.AddSupplyCurrent(m_swerve->TotalSupplyCurrent());
     m_battery.Step(current, kDt);
     m_metrics.maxTotalCurrent = std::max(m_metrics.maxTotalCurrent, current);
     UpdateMetrics(kDt);
@@ -428,49 +358,25 @@ void PhysicsWorld::Step(double loopSeconds) {
   Publish();
 }
 
-void PhysicsWorld::ReadControls() {
-  for (auto& m : m_motors) {
-    const auto applied = m->device->GetAppliedControl();
-    if (!applied) {
-      continue;
+void PhysicsWorld::FollowMatchMode() {
+  // The game's timeline (AUTO, SHIFTS, grace) follows the DriverStation, on simulated time.
+  rb::Mode mode = rb::Mode::Disabled;
+  if (frc::DriverStation::IsEnabled()) {
+    if (frc::DriverStation::IsAutonomous()) {
+      mode = rb::Mode::Auto;
+    } else if (frc::DriverStation::IsTeleop()) {
+      mode = rb::Mode::Teleop;
     }
-    const auto request = mayhem::sim::FromApplied(*applied);
-    if (!request) {
-      continue;
-    }
-    int leaderId = -1;
-    if (const auto* f = std::get_if<mayhem::sim::Follower>(&*request)) {
-      leaderId = f->leaderId;
-    } else if (const auto* s = std::get_if<mayhem::sim::StrictFollower>(&*request)) {
-      leaderId = s->leaderId;
-    }
-    m->follower = leaderId >= 0;
-    if (m->follower) {
-      for (auto& other : m_motors) {
-        if (other->id == leaderId && other.get() != m.get()) {
-          m->emulator.SetLeader(&other->emulator);
-        }
-      }
-    }
-    m->emulator.SetControl(*request);
+  }
+  if (mode != m_mode) {
+    m_mode = mode;
+    m_game->SetMode(mode, m_time);
   }
 }
 
 void PhysicsWorld::StepMechanisms(double dt, double bus) {
-  auto step = [&](Mechanism which, auto& plant) {
-    double torque = 0, damping = 0;
-    const double position = plant.RotorPosition(), velocity = plant.RotorVelocity();
-    // Leaders first: a follower copies its leader's output from this step.
-    for (bool followers : {false, true}) {
-      for (auto& m : m_motors) {
-        if (m->mechanism == which && m->follower == followers) {
-          torque += m->emulator.Step(dt, bus, position, velocity);
-          damping += m->emulator.RotorDamping();
-        }
-      }
-    }
-    plant.Step(dt, torque, damping);
-  };
+  // Leaders first: a follower copies its leader's output from this step.
+  auto step = [&](Mechanism which, auto& plant) { m_motors.Step(which, plant, dt, bus); };
   step(Mechanism::kShooter, m_flywheel);
   step(Mechanism::kHood, m_hood);
   step(Mechanism::kSlide, m_slide);
@@ -496,7 +402,7 @@ void PhysicsWorld::StepGame(double dt) {
   m_robotHeight = std::max({hopperTop, hoodTop, sc::robot::kStowedHeightM});
 
   // Intake: the main roller rides on the slide; it pulls FUEL in once out and spinning.
-  auto& zone = m_fuel->Intake(m_intakeIndex);
+  auto& zone = m_game->Fuel().Intake(m_intakeIndex);
   const double rollerX = sc::intake::kRollerStowedX + kSlideDirX * extension;
   zone.xMax = std::max(zone.xMin, rollerX + sc::intake::kRollerRadiusM + 0.04);
   zone.enabled =
@@ -519,20 +425,17 @@ void PhysicsWorld::StepGame(double dt) {
     m_feedProgress = 0;
   }
 
-  // Scored FUEL leaves the hub on its neutral-zone side.
-  for (auto it = m_respawns.begin(); it != m_respawns.end();) {
-    if (it->at <= m_time) {
-      const auto c = rebuilt::HubCenter(it->red);
-      const double side = it->red ? -1 : 1;
-      const double spread = static_cast<double>((it->ball * 37) % 11 - 5) * 0.09;
-      m_fuel->Place(it->ball, c[0] + side * 0.85, c[1] + spread);
-      it = m_respawns.erase(it);
-    } else {
-      ++it;
-    }
-  }
-
-  m_fuel->Step(dt, &m_terrain, &m_obstacles);
+  // FUEL, the HUBs (through the funnel and the counter, scored at its sensors, out the exits),
+  // the OUTPOSTs, strays and the match's scoring.
+  m_game->Step(dt, m_time);
+  const bool weAreRed =
+      frc::DriverStation::GetAlliance().value_or(frc::DriverStation::Alliance::kBlue) ==
+      frc::DriverStation::Alliance::kRed;
+  auto counted = [](const rb::AllianceScore& s) {
+    return s.fuelAuto + s.fuelTeleop + s.fuelInactive;
+  };
+  m_metrics.scoredOwnHub = counted(m_score.Of(weAreRed));
+  m_metrics.scoredOtherHub = counted(m_score.Of(!weAreRed));
 }
 
 void PhysicsWorld::LaunchBall() {
@@ -559,8 +462,8 @@ void PhysicsWorld::LaunchBall() {
                       speed * std::sin(theta)};
   const double w = sc::shooter::kBackspinPerSpeed * speed;
   const Vec3 spin{w * std::sin(heading), -w * std::cos(heading), 0};
-  m_fuel->LaunchHeld(m_robotIndex, position, velocity, spin);
-  m_flywheel.RemoveEnergy(0.5 * sc::fuel::kMassKg * speed * speed *
+  m_game->Fuel().LaunchHeld(m_robotIndex, position, velocity, spin);
+  m_flywheel.RemoveEnergy(0.5 * rb::fuel::kMass * speed * speed *
                           sc::shooter::kShotEnergyLossFactor);
   m_metrics.shotsFired++;
 }
@@ -586,10 +489,11 @@ void PhysicsWorld::UpdateMetrics(double dt) {
                     name.c_str(), m_time, p.x, p.y, p.yaw * 180 / kPi, std::hypot(v.vx, v.vy));
       m_metrics.hits.emplace_back(text);
     }
-    if (name.rfind(rebuilt::kPerimeterName, 0) == 0) {
+    // Obstacle names from rebuilt2026::Game.
+    if (name.rfind("perimeter", 0) == 0) {
       m_metrics.wallHits++;
       m_metrics.worstWallImpulse = std::max(m_metrics.worstWallImpulse, e.impulse);
-    } else if (name.rfind(rebuilt::kTrenchArmPrefix, 0) == 0) {
+    } else if (name.rfind("trench_arm", 0) == 0) {
       m_metrics.trenchArmHits++;
     } else {
       m_metrics.obstacleHits++;
@@ -630,8 +534,8 @@ void PhysicsWorld::Publish() {
                                      units::meter_t{sc::intake::kKickerPivotZ}},
                   frc::Rotation3d{0_rad, units::radian_t{-m_kickerAngle}, 0_rad}},
   });
-  m_fuelLog.Set(mayhem::sim::ToTranslations(m_fuel->GroundPositions()));
-  m_flyingLog.Set(mayhem::sim::ToTranslations(m_fuel->FlyingPositions()));
+  m_fuelLog.Set(mayhem::sim::ToTranslations(m_game->Fuel().GroundPositions()));
+  m_flyingLog.Set(mayhem::sim::ToTranslations(m_game->Fuel().FlyingPositions()));
   m_hopperLog.Set(HopperCount());
   m_batteryLog.Set(m_battery.BusVoltage());
   m_currentLog.Set(m_battery.TotalCurrent());
@@ -670,7 +574,7 @@ const PhysicsWorld::ShotModel& PhysicsWorld::Shots() {
    */
   static const ShotModel model = [] {
     const auto& speeds = shooter::kHubLUT.Points();
-    const double z0 = sc::shooter::kExitZ, target = rebuilt::kHubTopM;
+    const double z0 = sc::shooter::kExitZ, target = rb::hub::kRimHeight;
     ShotModel best{sc::shooter::kExitSpeedRatio,
                    sc::shooter::kLaunchAngleAtZero,
                    sc::shooter::kLaunchAnglePerHoodRotation,
@@ -742,7 +646,8 @@ const PhysicsWorld::ShotModel& PhysicsWorld::Shots() {
 // Flight of one shot from the shooter exit, for the shot tuner (see ShotTuningTest).
 PhysicsWorld::Flight PhysicsWorld::FlyShot(double exitSpeed, double launchAngle) {
   Flight f;
-  f.range = RangeAtHeight(exitSpeed, launchAngle, sc::shooter::kExitZ, rebuilt::kHubTopM, &f.time);
+  f.range =
+      RangeAtHeight(exitSpeed, launchAngle, sc::shooter::kExitZ, rb::hub::kRimHeight, &f.time);
   return f;
 }
 

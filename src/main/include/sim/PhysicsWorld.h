@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -19,10 +20,10 @@
 #include <ctre/phoenix6/TalonFX.hpp>
 
 #include "logging/Logger.h"
+#include "mayhem/games/rebuilt2026.hpp"
 #include "mayhem/sim/battery.hpp"
-#include "mayhem/sim/field.hpp"
-#include "mayhem/sim/game_pieces.hpp"
 #include "mayhem/sim/mechanisms.hpp"
+#include "mayhem/sim/phoenix6_robot.hpp"
 #include "mayhem/sim/swerve.hpp"
 #include "mayhem/sim/talonfx.hpp"
 
@@ -30,18 +31,6 @@ namespace sim {
 
 /** The simulated mechanisms, one plant each. */
 enum class Mechanism { kShooter, kHood, kSlide, kIntakeRollers, kFeeder, kIndexer };
-
-/**
- * The drivetrain's side of the simulation. Phoenix applies the drivetrain's request and samples
- * odometry on its 250 Hz odometry thread; the world calls this every 4 ms of simulated time
- * instead.
- */
-class DriveHooks {
- public:
-  virtual ~DriveHooks() = default;
-  /** Apply the current swerve request to the simulated modules and update odometry. */
-  virtual void ControlTick(double fpgaSeconds) = 0;
-};
 
 /**
  * Perturbations of the nominal robot, for Monte Carlo runs. Applied when the world is created
@@ -60,6 +49,10 @@ struct Perturbation {
 
 /** What happened during a run, for tests and Monte Carlo reports. */
 struct Metrics {
+  /**
+   * FUEL the HUB's counter counted (6.5.1: it went through the HUB and past the sensors), for our
+   * alliance's HUB and the other one, whether or not the HUB was active. Points are in Score().
+   */
   int shotsFired = 0, intaked = 0, scoredOwnHub = 0, scoredOtherHub = 0;
   int wallHits = 0, trenchArmHits = 0, obstacleHits = 0;
   double maxImpulse = 0, worstWallImpulse = 0;
@@ -72,8 +65,10 @@ struct Metrics {
 };
 
 /**
- * The simulated robot and field: mayhem::sim (vendored from Mayhem) running the drivetrain,
- * every mechanism, the battery, the REBUILT field and all FUEL, on simulated time. The robot code
+ * The simulated robot on the simulated field: mayhem::sim (vendored from Mayhem) running the
+ * drivetrain, every mechanism and the battery, inside Mayhem's 2026 REBUILT game
+ * (mayhem::games::rebuilt2026: the field from its CAD, all FUEL, the HUBs' counters, the match
+ * timeline and scoring), on simulated time. The robot code
  * keeps commanding its real Phoenix devices; each loop the world reads every motor's applied
  * control (TalonFX::GetAppliedControl) into Mayhem's TalonFX emulator, configured from the same
  * TalonFXConfiguration, and steps 20 x 1 ms. Nothing depends on the wall clock, so a test can run
@@ -107,7 +102,14 @@ class PhysicsWorld {
   void SetMechanismPosition(const ctre::phoenix6::hardware::TalonFX& device, double rotations);
 
   mayhem::sim::SwerveSim& Swerve() { return *m_swerve; }
-  void SetDriveHooks(DriveHooks* hooks) { m_driveHooks = hooks; }
+  /**
+   * The drivetrain's side of the simulation (mayhem::sim::phoenix6::DrivetrainSim::ControlTick):
+   * Phoenix applies the drivetrain's request and samples odometry on its 250 Hz thread; the world
+   * calls this every 4 ms of simulated time instead. Empty: none.
+   */
+  void SetControlTick(std::function<void(double fpgaSeconds)> tick) {
+    m_controlTick = std::move(tick);
+  }
 
   /** Runs one robot loop of physics (20 x 1 ms). Called from Robot::SimulationPeriodic. */
   void Step(double loopSeconds);
@@ -135,7 +137,10 @@ class PhysicsWorld {
   const Metrics& GetMetrics() const { return m_metrics; }
   const Perturbation& GetPerturbation() const { return m_perturbation; }
   double SimSeconds() const { return m_time; }
-  mayhem::sim::GamePieces& Fuel() { return *m_fuel; }
+  mayhem::sim::GamePieces& Fuel() { return m_game->Fuel(); }
+  /** The match as the field scores it (points, FUEL counted per HUB, TOWER, RP). */
+  const mayhem::games::rebuilt2026::Score& Score() const { return m_score; }
+  mayhem::games::rebuilt2026::Game& Game() { return *m_game; }
 
   /** Launch model fitted to the robot's hub lookup tables (see Calibrate). */
   struct ShotModel {
@@ -152,43 +157,35 @@ class PhysicsWorld {
 
  private:
   PhysicsWorld();
-  struct MotorEntry;
 
-  void ReadControls();
   void StepMechanisms(double dt, double bus);
   void StepGame(double dt);
   void LaunchBall();
   void UpdateMetrics(double dt);
   void Publish();
-  MotorEntry* Find(const ctre::phoenix6::hardware::TalonFX& device) const;
+  void FollowMatchMode();
 
   Perturbation m_perturbation;
-  std::vector<std::unique_ptr<MotorEntry>> m_motors;
+  mayhem::sim::phoenix6::MotorBank<Mechanism> m_motors;
   mayhem::sim::Flywheel m_flywheel;
   mayhem::sim::Arm m_hood;
   mayhem::sim::Elevator m_slide;
   mayhem::sim::Roller m_intakeRoller, m_feeder, m_indexer;
   std::unique_ptr<mayhem::sim::SwerveSim> m_swerve;
   mayhem::sim::Battery m_battery;
-  mayhem::sim::Terrain m_terrain;
-  mayhem::sim::Obstacles m_obstacles;
-  std::unique_ptr<mayhem::sim::GamePieces> m_fuel;
+  mayhem::sim::phoenix6::Brownout m_brownout;
+  mayhem::games::rebuilt2026::Score m_score;
+  std::unique_ptr<mayhem::games::rebuilt2026::Game> m_game;
+  mayhem::games::rebuilt2026::Mode m_mode = mayhem::games::rebuilt2026::Mode::Disabled;
   int m_robotIndex = 0, m_intakeIndex = 0;
-  DriveHooks* m_driveHooks = nullptr;
+  std::function<void(double)> m_controlTick;
   bool m_keepPoseOnReset = false;
   bool m_fieldEnabled = true;
-  bool m_brownedOut = false;
   bool m_wasBeached = false;
   std::size_t m_lane = 0;
 
   double m_time = 0, m_tickAccum = 0, m_feedProgress = 0, m_kickerAngle = 0, m_robotHeight = 0;
   double m_beachedTimer = 0;
-  struct PendingRespawn {
-    int ball;
-    double at;
-    bool red;
-  };
-  std::vector<PendingRespawn> m_respawns;
   Metrics m_metrics;
   std::set<std::string> m_touching;
   std::string m_lastContacts;
