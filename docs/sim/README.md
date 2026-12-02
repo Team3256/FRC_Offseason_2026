@@ -2,7 +2,9 @@
 
 The robot program runs in simulation on **Mayhem's physics engine** (`mayhem::sim`, vendored in
 `src/main/include/mayhem/sim/`, source in [Mayhem](https://github.com/ryanabraham1/Mayhem) under
-`lib-cpp/include/mayhem/sim/`). Everything is the real robot code: `RobotContainer`,
+`lib-cpp/include/mayhem/sim/`), playing **Mayhem's 2026 REBUILT game**
+(`mayhem::games::rebuilt2026`, vendored in `src/main/include/mayhem/games/`: the field, FUEL and
+scoring are Mayhem's, so every robot on it plays the same game). Everything is the real robot code: `RobotContainer`,
 `Superstructure`, the Mayhem auto runner, Phoenix control requests. Only the motors, sensors,
 drivetrain and field are simulated, and nothing depends on the wall clock. A 20 s autonomous runs in
 about 1 s, the whole test suite in about 30 s, and a run with a given seed repeats bit for bit.
@@ -15,13 +17,15 @@ about 1 s, the whole test suite in about 30 s, and a run with a given seed repea
 | Mechanisms | Flywheel (shooter), arm (hood, gravity), elevator (intake slide on its 12° rack), rollers (intake, feeder, indexer), with hard stops | `sim/PhysicsWorld.cpp` |
 | Drivetrain | 6-DOF chassis on four spring-loaded wheel contacts with tire slip (friction circle, Stribeck), load transfer, bellypan and bumper contacts. Phoenix's swerve request math (deadbands, discretize, desaturate, optimize, cosine compensation, coupling) runs every 4 ms like Phoenix's odometry thread; odometry is a WPILib pose estimator fed by the simulated modules, gyro and camera. | `sim/DrivetrainSim.cpp`, `Drivetrain.cpp` |
 | Battery | Internal + wiring resistance, bus filtered by wiring and capacitance, roboRIO brownout at 4.75 V (outputs off), disabled robot = all motors neutral | `sim/PhysicsWorld.cpp` |
-| 2026 REBUILT field | Walls, hubs (body + funnel), the four bumps (real profile: 6.5 in ridge, 15° ramps), trench arms (22.25 in clearance, checked against the robot's height: hopper on the slide, hood angle), trench posts, towers, depots | `sim/Rebuilt2026.cpp` |
-| FUEL | All 408 staged balls (positions from AdvantageScope's field model), rolling, ball–ball and ball–robot contacts, intake (only when the slide is out and the rollers spin), hopper (8 preloaded, 40 max), feeding, shots with drag and backspin, hub scoring, scored FUEL coming back out | `sim/PhysicsWorld.cpp` |
+| 2026 REBUILT field | From the FE-2026 field CAD: walls and guardrails, HUBs (47 in body for robots), bumps (6.5 in ridge, 15° ramps), trenches (arm at 22.25 in, checked against the robot's height: hopper on the slide, hood angle), towers (uprights, rungs), depots, OUTPOSTs (CHUTE with its door, CORRAL) | Mayhem `games/rebuilt2026.hpp` |
+| FUEL and scoring | The staged FUEL (NEUTRAL ZONE, DEPOTS, CHUTES), rolling, ball–ball and ball–robot contacts. A shot falls through the HUB's opening into the HUB's own CAD (funnel, ramps, the counter's lanes and wheels) and **scores when it passes the counter's sensors** (6.5.1), then rolls out the exits into the NEUTRAL ZONE. The match timeline follows the DriverStation: active/inactive HUBs by SHIFT, the 3 s grace, AUTO FUEL deciding SHIFT 1. FUEL leaving the field is put back by staff. `PhysicsWorld::Score()` has the points. | Mayhem `games/rebuilt2026.hpp` |
+| Robot and FUEL | Intake (only when the slide is out and the rollers spin), hopper (8 preloaded, 40 max), feeding, shots with drag and backspin from the shooter's lanes | `sim/PhysicsWorld.cpp` |
 | Camera | `VisionIOSim` sees the robot's **true** pose plus noise; the estimate fuses it like on the robot | `VisionIOSim.cpp` |
 
 The shot model is fitted to the robot's own hub lookup tables at startup (they are tuned on the real
-robot, so they score): this robot lobs into the hub (exit ≈ 0.38 × flywheel surface speed, launch
-≈ 81°→76° as the hood opens), and the fit reproduces the table to 0.1 m.
+robot, so they score) and the measured time of flight: this robot lobs into the hub (exit ≈ 0.29 ×
+flywheel surface speed, launch ≈ 81° less 231° per hood rotation), and the fit lands each table
+shot within 0.17 m (rms) of the opening's centre, time of flight within 0.12 s. Test runs print it.
 
 ## Running it
 
@@ -38,7 +42,8 @@ macOS can kill (`exit 137`/SIGKILL) a test binary that was relinked in place. Re
 
 **`AutoPhysicsTest`** runs every auto for the whole 20 s on the full field and fails on the first
 problem a real field would show, in time order: tipping, hitting a wall / trench arm / post /
-hub, beaching, the auto failing or not finishing, browning out, never shooting or scoring. The
+hub, beaching, the auto failing or not finishing, browning out, never shooting or never getting FUEL counted
+by its HUB. The
 message lists every hit with time, pose and speed.
 
 **Monte Carlo** (`tools/sim/montecarlo.sh`): hundreds of runs of one auto, each on a randomly

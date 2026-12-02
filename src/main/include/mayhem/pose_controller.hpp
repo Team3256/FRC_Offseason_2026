@@ -36,6 +36,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <string_view>
 
 namespace mayhem {
@@ -51,15 +52,37 @@ struct Constraints {
   // Slow down before a slower step ahead (speed <= sqrt(cap^2 + 2 a d), d = distance to
   // its handoff point) instead of after its handoff. Needs per-anchor caps; off = BLine.
   bool anticipateSpeedCaps = false;
+  // Braking profile for the end of a path (0 = off, the BLine P law alone): while the path
+  // ends ahead, speed <= sqrt(2 * stopDeceleration * room), room = remaining distance less
+  // (stopLag + dt) * the measured speed toward the target. Set stopDeceleration to what the
+  // robot can really brake at (at most maxAcceleration) and stopLag to the drivetrain's
+  // velocity-loop lag in seconds. AutoRunner::SetStopDeceleration supplies a live limit.
+  double stopDeceleration = 0, stopLag = 0;
 };
 enum class HeadingMode { Fixed, PointAt, Motion, Free };
 enum class MarkerKind { Rotation, Event };
+// When an event marker fires: at projected progress t (default), within `distance` of its
+// step's goal (GoalDistance), or within `distance` of the field point (x, y) (PointDistance).
+enum class MarkerTrigger { Progress, GoalDistance, PointDistance };
 // Rotation target or event trigger on the segment leading into its anchor,
-// placed by projected progress t in [0, 1].
+// placed by projected progress t in [0, 1]. Progress event markers fire in list order (one
+// waits for those before it); an event marker with a distance trigger fires on its own, by
+// distance instead of t (first 64 markers of a step). `hold` (AutoRunner): the
+// bound action is begun at the marker and ticked every loop until it succeeds or the step
+// exits (a `during` action started at the marker), instead of only running its `begin`.
 struct PathMarker {
   MarkerKind kind = MarkerKind::Event; double t = .5; double heading = 0;
   std::string_view key; bool profiled = true;
+  MarkerTrigger trigger = MarkerTrigger::Progress; double distance = 0, x = 0, y = 0;
+  bool hold = false;
 };
+// Whether an event marker's trigger is met at `progress` along its segment, `goalDistance`
+// from its step's goal, with the robot at `pose`.
+inline bool MarkerPassed(const PathMarker& m, double progress, double goalDistance, double x, double y) {
+  if (m.trigger == MarkerTrigger::GoalDistance) return goalDistance <= m.distance;
+  if (m.trigger == MarkerTrigger::PointDistance) return std::hypot(m.x - x, m.y - y) <= m.distance;
+  return m.t <= progress;
+}
 struct Goal {
   Pose pose;
   double translationTolerance = .03, rotationTolerance = 0.03490658503988659;
@@ -75,15 +98,20 @@ struct ControlState {
   Velocity previous; double settled = 0;
   double sx = 0, sy = 0, rotHeading = 0, rotRemaining = NAN;
   std::size_t events = 0; bool started = false; double acceptedRemaining = INFINITY;
+  // Distance-triggered event markers of the active anchor already fired (bit i = marker i).
+  std::uint64_t distanceFired = 0;
 };
 struct ControlResult {
   Velocity command; bool reached = false; bool valid = true; bool handoff = false;
-  // Markers [eventsBegin, eventsEnd) of the active anchor were passed this tick.
+  // Markers [eventsBegin, eventsEnd) of the active anchor were passed this tick: its
+  // progress-triggered event markers fired (other markers in the range did not).
   std::size_t eventsBegin = 0, eventsEnd = 0;
   double progress = 0, remaining = 0;
   // Distance to the active anchor, and |heading error| against the heading the
   // follower is steering to this tick (PointAt, Motion, markers included).
   double translationError = 0, rotationError = 0;
+  // Distance-triggered event markers of the active anchor that fired this tick (bit i = marker i).
+  std::uint64_t distanceEvents = 0;
 };
 inline double Wrap(double angle) { return std::atan2(std::sin(angle), std::cos(angle)); }
 // Path follower ported from BLine-Lib's FollowPath, RotationProgress and ChassisRateLimiter
@@ -101,7 +129,7 @@ class PathFollower {
   void SetMaxDt(double maxDt) { if (std::isfinite(maxDt) && maxDt > 0) maxDt_ = maxDt; }
   double MaxDt() const { return maxDt_; }
   void Reset(Pose pose, Velocity measured = {}) {
-    state_ = {measured, 0, pose.x, pose.y, pose.heading, NAN, 0, true, INFINITY};
+    state_ = {measured, 0, pose.x, pose.y, pose.heading, NAN, 0, true, INFINITY, 0};
   }
   // caps (optional, `count` entries): max velocity of the step owning each anchor; used
   // only with c.anticipateSpeedCaps.
@@ -115,11 +143,12 @@ class PathFollower {
       state_.previous.vx, state_.previous.vy, state_.previous.omega, state_.settled, state_.sx,
       state_.sy, dt, c.maxVelocity, c.maxAcceleration, c.maxAngularVelocity,
       c.maxAngularAcceleration, c.translationKp, c.rotationKp, c.handoffRadius, c.crossTrackKp,
-      c.minVelocity};
+      c.minVelocity, c.stopDeceleration, c.stopLag};
     for (double v : nums) if (!std::isfinite(v)) return Invalid();
     if (dt <= 0 || c.maxVelocity <= 0 || c.maxAcceleration <= 0 ||
         c.maxAngularVelocity <= 0 || c.maxAngularAcceleration <= 0 || c.translationKp <= 0 ||
-        c.rotationKp <= 0 || c.handoffRadius <= 0 || c.crossTrackKp <= 0 || c.minVelocity < 0)
+        c.rotationKp <= 0 || c.handoffRadius <= 0 || c.crossTrackKp <= 0 || c.minVelocity < 0 ||
+        c.stopDeceleration < 0 || c.stopLag < 0)
       return Invalid();
     dt = std::min(dt, maxDt_);
     for (std::size_t i = 0; i < count; ++i) {
@@ -134,7 +163,10 @@ class PathFollower {
         return Invalid();
       for (std::size_t m = 0; m < g->markerCount; ++m)
         if (!std::isfinite(g->markers[m].t) ||
-            (g->markers[m].kind == MarkerKind::Rotation && !std::isfinite(g->markers[m].heading)))
+            (g->markers[m].kind == MarkerKind::Rotation && !std::isfinite(g->markers[m].heading)) ||
+            (g->markers[m].trigger != MarkerTrigger::Progress &&
+             !(m < 64 && std::isfinite(g->markers[m].distance) && g->markers[m].distance >= 0 &&
+               std::isfinite(g->markers[m].x) && std::isfinite(g->markers[m].y))))
           return Invalid();
     }
     const double sx = state_.sx, sy = state_.sy;
@@ -158,8 +190,15 @@ class PathFollower {
     out.eventsBegin = state_.events;
     std::size_t events = state_.events;
     for (; events < T.markerCount; ++events)
-      if (T.markers[events].kind == MarkerKind::Event && T.markers[events].t > progress && !handoff) break;
+      if (T.markers[events].kind == MarkerKind::Event && !handoff &&
+          T.markers[events].trigger == MarkerTrigger::Progress && T.markers[events].t > progress) break;
     out.eventsEnd = events;
+    std::uint64_t distanceFired = state_.distanceFired;
+    for (std::size_t m = 0; m < T.markerCount && m < 64; ++m) {
+      const std::uint64_t bit = std::uint64_t{1} << m;
+      if (T.markers[m].kind != MarkerKind::Event || T.markers[m].trigger == MarkerTrigger::Progress || (distanceFired & bit)) continue;
+      if (handoff || MarkerPassed(T.markers[m], progress, distance, pose.x, pose.y)) { distanceFired |= bit; out.distanceEvents |= bit; }
+    }
     const double progressAlong = std::min(along, state_.acceptedRemaining);
     double fromHeading = state_.rotHeading;
     double fromRemaining = std::isfinite(state_.rotRemaining) ? state_.rotRemaining : along;
@@ -224,7 +263,7 @@ class PathFollower {
                       std::abs(measured.omega) <= T.velocityTolerance;
     const double settled = inPose && (T.settleTime <= 0 || slow) ? state_.settled + dt : 0;
     if (inPose && (T.settleTime <= 0 || settled >= T.settleTime)) {
-      state_.previous = {}; state_.settled = settled; state_.events = events;
+      state_.previous = {}; state_.settled = settled; state_.events = events; state_.distanceFired = distanceFired;
       out.reached = true; return out;
     }
     // Translation: P on remaining distance clamped to max velocity, optional floor,
@@ -239,6 +278,13 @@ class PathFollower {
           speed = std::min(speed, std::sqrt(caps[i] * caps[i] + 2 * c.maxAcceleration * std::max(0.0, d)));
         d += std::hypot(anchors[i]->pose.x - anchors[i - 1]->pose.x, anchors[i]->pose.y - anchors[i - 1]->pose.y);
       }
+    }
+    if (c.stopDeceleration > 0 && std::isfinite(remaining)) {
+      // Braking profile: never faster than the robot can stop from in the room left. The
+      // room is measured from where the robot will be once this command takes effect.
+      const double closing = distance > 1e-9 ? std::max(0.0, (measured.vx * dx + measured.vy * dy) / distance) : 0;
+      const double room = std::max(0.0, remaining - closing * (c.stopLag + dt));
+      speed = std::min(speed, std::sqrt(2 * c.stopDeceleration * room));
     }
     if (c.minVelocity > 0 && remaining > T.translationTolerance)
       speed = std::max(speed, std::min(c.minVelocity, c.maxVelocity));
@@ -261,11 +307,11 @@ class PathFollower {
     if (handoff) {
       // Continue from the heading requested now (Motion/PointAt included), so it never jumps.
       state_.rotHeading = desiredHeading; state_.rotRemaining = tail;
-      state_.sx = T.pose.x; state_.sy = T.pose.y; state_.events = 0; state_.settled = 0;
+      state_.sx = T.pose.x; state_.sy = T.pose.y; state_.events = 0; state_.distanceFired = 0; state_.settled = 0;
       state_.acceptedRemaining = std::min(progressAlong, tail);
     } else {
       if (!std::isfinite(state_.rotRemaining)) state_.rotRemaining = along;
-      state_.events = events; state_.settled = settled; state_.acceptedRemaining = progressAlong;
+      state_.events = events; state_.distanceFired = distanceFired; state_.settled = settled; state_.acceptedRemaining = progressAlong;
     }
     out.command = state_.previous; out.reached = handoff; out.handoff = handoff;
     return out;
