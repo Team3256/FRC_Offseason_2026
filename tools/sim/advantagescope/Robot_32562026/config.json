@@ -1,0 +1,37 @@
+{
+  "name": "3256 2026",
+  "isFTC": false,
+  "rotations": [],
+  "position": [
+    0,
+    0,
+    0
+  ],
+  "cameras": [],
+  "components": [
+    {
+      "zeroedRotations": [],
+      "zeroedPosition": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "zeroedRotations": [],
+      "zeroedPosition": [
+        0.283,
+        0.0,
+        -0.494
+      ]
+    },
+    {
+      "zeroedRotations": [],
+      "zeroedPosition": [
+        -0.1525,
+        0.0,
+        -0.0825
+      ]
+    }
+  ]
+}
